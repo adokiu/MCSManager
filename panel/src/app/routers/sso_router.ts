@@ -6,7 +6,8 @@ import permission from "../middleware/permission";
 import validator from "../middleware/validator";
 import { logger } from "../service/log";
 import { getOperationLoggerOperator, operationLogger } from "../service/operation_logger";
-import { checkBanIp, loginSuccess } from "../service/passport_service";
+import { canManageUser } from "../service/permission_service";
+import { checkBanIp, getUserUuid, loginSuccess } from "../service/passport_service";
 import {
   buildAuthorizationUrl,
   generateCodeVerifier,
@@ -39,6 +40,18 @@ function hasPendingSsoBind(ctx: Koa.ParameterizedContext): boolean {
   if (!ssoSub || !ssoBindTimestamp) return false;
   if (Date.now() - ssoBindTimestamp > SSO_BIND_SESSION_TTL) return false;
   return !userSystem.getUserBySsoSub(ssoSub);
+}
+
+// The SSO username is the IdP username (`name` / `preferred_username`), never
+// the subject identifier. The subject is still kept separately for binding.
+function getSsoUserName(claims: Record<string, unknown>): string {
+  for (const key of ["name", "preferred_username", "username"]) {
+    const value = claims[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      return value.trim();
+    }
+  }
+  return "";
 }
 
 // [Public] Return SSO configuration (no secrets)
@@ -158,20 +171,21 @@ router.get(
 
     try {
       let sub: string;
+      let claims: Record<string, unknown> = {};
 
       if (isOAuth2) {
         const code = callbackUrl.searchParams.get("code");
         if (!code) throw new Error("OAuth 2.0 callback missing code parameter");
         const stateParam = callbackUrl.searchParams.get("state");
         if (stateParam !== expectedState) throw new Error("OAuth 2.0 state mismatch");
-        ({ sub } = await handleOAuth2Callback(code, codeVerifier, ssoRedirectUri));
+        ({ sub, claims } = await handleOAuth2Callback(code, codeVerifier, ssoRedirectUri));
       } else {
         // Rebuild the callback URL from the session-pinned redirect_uri (trusted)
         // plus THIS request's query string (code/state), matching the exact
         // redirect_uri the IdP saw during /authorize.
         const reconstructedUrl = new URL(ssoRedirectUri);
         reconstructedUrl.search = callbackUrl.search;
-        ({ sub } = await handleOIDCCallback(
+        ({ sub, claims } = await handleOIDCCallback(
           reconstructedUrl,
           expectedState,
           expectedNonce,
@@ -179,7 +193,8 @@ router.get(
         ));
       }
 
-      logger.info(`[SSO] Callback received for sub: ${sub}`);
+      const ssoUserName = getSsoUserName(claims);
+      logger.info(`[SSO] Callback received for sub: ${sub}, user: ${ssoUserName}`);
 
       // Check if user is already bound
       const existingUser = userSystem.getUserBySsoSub(sub);
@@ -197,6 +212,7 @@ router.get(
 
       // Not bound yet - redirect to bind page
       ctx.session!["ssoBindSub"] = sub;
+      ctx.session!["ssoBindUserName"] = ssoUserName;
       ctx.session!["ssoBindTimestamp"] = Date.now();
       ctx.session!.save();
 
@@ -285,7 +301,7 @@ router.post(
       throw new Error("This account is already bound to another SSO provider");
     }
 
-    await userSystem.bindSso(user.uuid, ssoSub);
+    await userSystem.bindSso(user.uuid, ssoSub, true);
 
     // Clean up session
     delete ctx.session["ssoBindSub"];
@@ -301,6 +317,94 @@ router.post(
     });
 
     logger.info(`[SSO] User ${userName} bound to SSO sub: ${ssoSub}`);
+    ctx.body = token;
+  }
+);
+
+// [Public] Create a new MCSManager account from the pending SSO identity.
+// The username is the IdP username (name/preferred_username), the user chooses
+// the password, and the account is always a regular user. The subject (sub) is
+// kept separately for SSO binding.
+router.post(
+  "/create",
+  permission({ token: false, level: null }),
+  validator({ body: { password: String } }),
+  async (ctx: Koa.ParameterizedContext) => {
+    if (!systemConfig?.ssoEnabled) {
+      ctx.status = 403;
+      ctx.body = "SSO is not enabled";
+      return;
+    }
+
+    if (!checkBanIp(ctx)) throw new Error($t("TXT_CODE_router.login.ban"));
+
+    if (!ctx.session) throw new Error("Session is null");
+
+    const ssoSub = ctx.session["ssoBindSub"];
+    const ssoUserName = String(ctx.session["ssoBindUserName"] || "").trim();
+    const ssoBindTimestamp = ctx.session["ssoBindTimestamp"];
+
+    if (!ssoSub) {
+      throw new Error("No pending SSO binding session");
+    }
+
+    if (!ssoBindTimestamp || Date.now() - ssoBindTimestamp > SSO_BIND_SESSION_TTL) {
+      delete ctx.session["ssoBindSub"];
+      delete ctx.session["ssoBindUserName"];
+      delete ctx.session["ssoBindTimestamp"];
+      ctx.session.save();
+      throw new Error("SSO binding session expired");
+    }
+
+    const alreadyBound = userSystem.getUserBySsoSub(ssoSub);
+    if (alreadyBound) {
+      delete ctx.session["ssoBindSub"];
+      delete ctx.session["ssoBindUserName"];
+      delete ctx.session["ssoBindTimestamp"];
+      ctx.session.save();
+      throw new Error("This SSO account is already bound to another user");
+    }
+
+    if (!ssoUserName) {
+      throw new Error("The SSO provider did not return a user name");
+    }
+
+    const passWord = String(ctx.request.body.password);
+    if (!userSystem.validatePassword(passWord)) {
+      throw new Error($t("TXT_CODE_router.user.passwordCheck"));
+    }
+
+    const userName = ssoUserName;
+    if (!userSystem.validateUserName(userName)) {
+      throw new Error("Invalid SSO user name");
+    }
+    if (userSystem.existUserName(userName)) {
+      throw new Error("This SSO user name already exists");
+    }
+
+    const user = await userSystem.create({
+      uuid: userSystem.validateUuid(ssoSub) ? ssoSub : undefined,
+      userName,
+      passWord,
+      permission: ROLE.USER,
+      ssoSub,
+      ssoBound: true
+    } as any);
+
+    delete ctx.session["ssoBindSub"];
+    delete ctx.session["ssoBindUserName"];
+    delete ctx.session["ssoBindTimestamp"];
+
+    const token = loginSuccess(ctx, user.userName);
+
+    operationLogger.info("user_login", {
+      operator_ip: ctx.ip,
+      operator_name: user.userName,
+      login_result: true,
+      login_method: "sso_create"
+    });
+
+    logger.info(`[SSO] Created user ${user.userName} for sub: ${ssoSub}`);
     ctx.body = token;
   }
 );
@@ -350,7 +454,7 @@ router.post(
       throw new Error("This account is already bound to another SSO provider");
     }
 
-    await userSystem.bindSso(user.uuid, ssoSub);
+    await userSystem.bindSso(user.uuid, ssoSub, true);
 
     delete ctx.session["ssoBindSub"];
     delete ctx.session["ssoBindTimestamp"];
@@ -377,6 +481,8 @@ router.put(
     const uuid = String(ctx.request.body.uuid);
     const user = userSystem.getUserByUuid(uuid);
     if (!user) throw new Error("User not found");
+    const actor = userSystem.getInstance(getUserUuid(ctx));
+    if (!canManageUser(actor, user)) ctx.throw(403, $t("TXT_CODE_permission.forbidden") as string);
 
     await userSystem.unbindSso(uuid);
 

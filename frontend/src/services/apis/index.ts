@@ -297,6 +297,18 @@ export const ssoBindLogin = useDefineApi<
   method: "POST"
 });
 
+export const ssoCreateUser = useDefineApi<
+  {
+    data: {
+      password: string;
+    };
+  },
+  string
+>({
+  url: "/api/auth/sso/create",
+  method: "POST"
+});
+
 export const ssoBindCurrent = useDefineApi<any, boolean>({
   url: "/api/auth/sso/bind-current",
   method: "POST"
